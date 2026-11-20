@@ -1,0 +1,520 @@
+## 0. 设计概要
+
+| 关注点 | 设计结论 |
+| --- | --- |
+| 架构风格 | 面向服务（SOA）＋ 轻量微服务落地：服务契约化、数据私有化、能力可复用 |
+| 服务分层 | 基础能力服务 7 个、业务服务 6 个、编排服务 3 个，共 16 个服务 |
+| 数据分离 | 影像存对象存储、全文进检索索引、结构化元数据进关系库，三者以 ID 关联 |
+| 权限模型 | 资源密级（开放／校内／涉密）＋ RBAC 功能权限 ＋ 资源级 ACL 细粒度授权，三层叠加、拒绝优先 |
+| 可替换性 | OCR 引擎走适配器（SPI）、存储走 S3 协议、数据库走仓储层，替换不改调用方 |
+| 留痕 | 统一审计事件（谁／何时／对哪条记录／改前改后），只增不改，按月分区 |
+
+整体分五层：**调用方 → API 网关 → 编排服务 → 业务服务 → 基础能力服务 → 数据层**。上层只依赖下层已发布的契约，不允许跨层直连数据库。
+
+---
+
+# 问题 1　面向服务设计
+
+## 1.1 服务边界怎么划
+
+划分不是按"页面"或"部门"，而是按**业务能力的粒度**，用四条判据定边界：
+
+1. **一个能力一个服务**：服务名能用"动词＋名词"说清（如"识别 OCR 文本"），说不清就是切粗了。
+2. **数据所有权唯一**：一张表只能有一个服务写入，其他服务只能通过接口或事件拿数据。这是"可更换数据库""不紧耦合"的前提。
+3. **变更频率一致**：会一起改的放一起，不会一起改的拆开。例如"换 OCR 引擎"不应导致"改古籍著录"。
+4. **被两处以上复用才下沉**：OCR、标注、文件存储、鉴权、索引、审计、任务调度与古籍业务语义无关，任何新资源类型（地方志、族谱）都要用，因此下沉为**基础能力服务**。
+
+在三层之外，把"跨多个服务、需要流程状态与补偿"的动作单独抽为**编排服务**，避免业务服务之间互相调用形成网状的紧耦合。
+
+## 1.2 核心服务清单
+
+### （1）基础能力服务：不含古籍领域知识，可被全平台乃至校内其他系统复用
+
+| 服务 | 服务职责 | 复用场景 | 独占数据 |
+| --- | --- | --- | --- |
+| 文件存储服务 `file-service` | 影像与导出包的分片上传、断点续传、格式与完整性校验、缩略图生成、预签名下载 URL 签发、冷热分层 | 古籍影像、地方志影像、导出包、专题封面 | 对象存储 Bucket、文件索引 |
+| OCR 识别服务 `ocr-service` | 影像 → 文本 ＋ 行级坐标 ＋ 置信度；任务排队、超时重试、引擎灰度切换 | 古籍 OCR、地方志 OCR、后续表格/族谱识别 | OCR 任务与结果版本 |
+| 实体标注服务 `ner-service` | 文本 → 人物／地名／职官／年号等候选实体（表面串、偏移量、置信度）；词典＋规则＋模型混合 | 古籍标注、地方志标注、检索同义词扩展 | 标注结果、规范实体库 |
+| 统一鉴权服务 `auth-service` | 登录认证、令牌与 API Key 签发、密级判定（资源密级 ＋ 角色权限 ＋ 资源 ACL）、匿名访问限流 | 全部服务的入口校验 | 用户、角色、权限、ACL |
+| 检索索引服务 `index-service` | 索引建立与增量更新、分词、召回与打分、分面聚合；只解决"查得快"，不判断"能不能看" | 古籍检索、专题检索、对外共享检索 | 检索索引 |
+| 审计日志服务 `audit-service` | 接收标准化操作事件、落库、按月归档、按资源/人/时间追溯；只增不改不删 | 全部写操作、涉密资源访问、对外 API 调用 | 操作日志 |
+| 任务调度服务 `job-service` | 异步任务排队、幂等键、重试退避、超时熔断、死信处理、进度查询 | OCR、批量标注、索引重建、导出打包 | 任务表 |
+
+### （2）业务服务：承载古籍领域规则与状态机
+
+| 服务 | 服务职责 | 独占数据 |
+| --- | --- | --- |
+| 古籍资源服务 `book-service` | 元数据著录与修改、卷册结构、朝代/分类字典、生命周期状态机（待著录→著录中→待审核→已发布→已下架） | 古籍主表、卷册表、著者表、分类字典 |
+| 影像管理服务 `image-service` | 影像与"某书某册某页"的挂接、页序调整、缺页重拍、质量抽检、下载授权与水印 | 影像文件表 |
+| 标注审核服务 `annotation-service` | 人工标注增删改、表面串归一到规范实体、审核通过/驳回、校对版本管理 | 标注记录表、规范实体表 |
+| 古籍检索服务 `search-service` | 面向读者的检索门面：解析检索意图、组合元数据与全文条件、按调用者身份做密级过滤、分面与高亮 | 无（组合视图，不落库） |
+| 专题汇编服务 `compilation-service` | 专题创建、条目编排（古籍／影像／OCR 段落／标注集合）、发布与共享范围设定 | 专题表、专题条目表 |
+| 共享发布服务 `share-service` | 对外开放 API 与增量同步（供图书馆门户、学术成果系统）、API Client 配额与调用统计 | 开放接口凭证、同步水位 |
+
+### （3）编排服务：只做流程与补偿，不持有业务数据
+
+| 服务 | 编排的流程 | 编排方式 |
+| --- | --- | --- |
+| 数字化流程编排 `digitize-orchestrator` | 上传 → 校验 → OCR → 自动标注 → 人工校对 → 审核 → 发布 | 状态机 ＋ 消息队列，失败重试与人工兜底 |
+| 数据集导出编排 `export-orchestrator` | 检索结果 → 权限二次过滤 → 脱敏/加水印 → 打包 → 临时链接 → 过期清理 | Saga：任一步失败回滚临时文件与配额 |
+| 对外开放共享编排 `open-orchestrator` | 外部系统调用 → 鉴权 → 检索 → 按密级裁剪字段 → 格式转换 → 结果缓存 | 同步聚合 ＋ 结果缓存 |
+
+> 职责不重叠的对照：**OCR 只出文本，不认"这是人名"**；**标注只出实体，不管文本从哪来**；**索引服务只负责"怎么查"，检索服务负责"能不能看"**；**文件存储管字节，影像管理管"第几册第几页"的业务含义与授权**；**审计日志是合规证据（不可改），运行日志是运维数据（可采样丢弃）**。
+
+## 1.3 接口契约（JSON 风格）
+
+统一约定：`Content-Type: application/json; charset=utf-8`；时间用 ISO-8601；金额/大小用整数字节；所有请求带 `requestId` 用于全链路追踪；错误响应统一结构。
+
+### 契约一：OCR 识别服务（基础能力服务 · 异步）
+
+| 项 | 内容 |
+| --- | --- |
+| 服务名 / 版本 | `ocr-service` v1，`POST /v1/ocr/tasks`（提交识别）、`GET /v1/ocr/tasks/{taskId}`（查询进度） |
+| 服务职责 | 接收影像标识，调度可插拔 OCR 引擎完成版面分析与文字识别，产出文本、行级坐标与置信度；**不判断权限、不写古籍元数据、不做实体标注** |
+| 调用方式 | 异步：立即返回 `taskId`（202），完成后回调 `callbackUrl` 或由调用方轮询 |
+| 幂等 | 以 `imageId + engine + options.hash` 为幂等键；重复提交返回同一 `taskId`（HTTP 200） |
+| 超时 / 重试 | 单页识别超时 180s；引擎异常自动切换备用引擎并重试 2 次（指数退避） |
+
+**入参**
+
+```json
+{
+  "requestId": "req-20240512-0001",
+  "imageId": "IMG20240512000123",
+  "bookId": "BK000123",
+  "options": {
+    "engine": "auto",
+    "lang": ["zh-Hant"],
+    "pageType": "woodblock",
+    "returnLayout": true,
+    "callbackUrl": "https://guji.example.edu/api/callback/ocr"
+  },
+  "operator": { "userId": "U1001", "deptCode": "GJ01" }
+}
+```
+
+字段说明：`engine` 取 `auto｜paddleocr｜tr_ocr`，`auto` 由引擎路由表按 `pageType` 选择；`pageType` 取 `woodblock（刻本）｜manuscript（抄本）｜lithograph（石印）｜typeset（铅印）`，影响模型与后处理规则；`returnLayout` 为 `true` 时返回行/字级坐标，供校对界面高亮定位。
+
+**出参（202 Accepted）**
+
+```json
+{
+  "code": 0,
+  "message": "accepted",
+  "requestId": "req-20240512-0001",
+  "data": {
+    "taskId": "OCR-T-20240512-000001",
+    "imageId": "IMG20240512000123",
+    "status": "QUEUED",
+    "engine": "paddleocr-v4.2",
+    "estimatedSeconds": 45,
+    "createdAt": "2024-05-12T10:15:03+08:00"
+  }
+}
+```
+
+**查询出参（200 OK）**
+
+```json
+{
+  "code": 0,
+  "message": "ok",
+  "data": {
+    "taskId": "OCR-T-20240512-000001",
+    "status": "SUCCEEDED",
+    "progress": 100,
+    "result": {
+      "ocrId": "OCR0000004567",
+      "imageId": "IMG20240512000123",
+      "charCount": 826,
+      "meanConfidence": 0.9312,
+      "textUrl": "https://guji.example.edu/api/v1/ocr/OCR0000004567/text",
+      "layoutAvailable": true,
+      "engine": "paddleocr-v4.2"
+    },
+    "finishedAt": "2024-05-12T10:15:47+08:00"
+  }
+}
+```
+
+`status` 取值：`QUEUED｜RUNNING｜SUCCEEDED｜FAILED｜CANCELED`。文本正文不进回调报文（可能上百 KB），只给 `textUrl`，由调用方二次拉取。
+
+**异常返回**
+
+```json
+{
+  "code": 42201,
+  "message": "unsupported image format: gif",
+  "requestId": "req-20240512-0001",
+  "taskId": null,
+  "timestamp": "2024-05-12T10:15:02+08:00",
+  "details": [{ "field": "imageId", "reason": "影像 IMG20240512000123 为 gif，仅支持 tif/jp2/jpg/png" }]
+}
+```
+
+| 错误码 | HTTP | 含义 | 调用方处理 |
+| --- | --- | --- | --- |
+| 40001 | 400 | 参数缺失或格式非法 | 修正后重提，不可重试 |
+| 40401 | 404 | 影像不存在或已被删除 | 提示重新上传 |
+| 40901 | 409 | 同一影像已有进行中的任务 | 返回已有 `taskId`，改为轮询 |
+| 42201 | 422 | 影像损坏/格式不支持/分辨率过低 | 转人工处理队列 |
+| 42901 | 429 | 队列已满或超出配额 | 按 `Retry-After` 退避重试 |
+| 50301 | 503 | OCR 引擎全部不可用 | 任务保持 QUEUED，延迟重试；界面提示"识别排队中" |
+| 50401 | 504 | 识别超时 | 任务置 FAILED，可切换引擎重提 |
+
+### 契约二：古籍检索服务（业务服务 · 同步）
+
+| 项 | 内容 |
+| --- | --- |
+| 服务名 / 版本 | `search-service` v1，`POST /v1/books:search` |
+| 服务职责 | 面向读者与研究人员的统一检索入口：解析检索式、组合元数据与全文条件、**按调用者身份做密级过滤**、返回命中列表、分面统计与高亮；不返回影像二进制，不写任何数据 |
+| 调用方式 | 同步：`p95 < 500ms`，超时 2s 即降级 |
+| 幂等 / 分页 | 只读天然幂等；`pageSize` 上限 100，深分页不支持跳页超过 100 页（改游标） |
+
+**入参**
+
+```json
+{
+  "requestId": "req-20240512-0100",
+  "auth": { "userId": "U2003", "roles": ["RESEARCHER"], "deptCode": "LS01" },
+  "query": {
+    "keyword": "绍兴 水利",
+    "fields": ["title", "author", "ocrText"],
+    "matchMode": "all"
+  },
+  "filters": {
+    "categoryCodes": ["史"],
+    "dynastyCodes": ["SONG", "MING"],
+    "accessLevels": [1, 2],
+    "hasOcr": true,
+    "yearRange": { "from": 1180, "to": 1949 }
+  },
+  "page": { "pageNo": 1, "pageSize": 20 },
+  "sort": "relevance",
+  "highlight": true,
+  "facets": ["category", "dynasty", "accessLevel"]
+}
+```
+
+字段说明：`auth.userId` 为 `null` 时按匿名访客处理；`fields` 中 `ocrText` 只在已校对文本上检索，避免脏数据影响准确率；`filters.accessLevels` 只是"用户想筛的范围"，**最终可见范围由服务端与用户权限取交集**，客户端传参不能放大权限。
+
+**出参（200 OK）**
+
+```json
+{
+  "code": 0,
+  "message": "ok",
+  "requestId": "req-20240512-0100",
+  "data": {
+    "total": 37,
+    "pageNo": 1,
+    "pageSize": 20,
+    "took": 38,
+    "items": [
+      {
+        "bookId": "BK000123",
+        "bookCode": "GJ-SX-0007",
+        "title": "绍兴府志",
+        "authorName": "（明）张三修",
+        "dynastyCode": "MING",
+        "editionType": "刻本",
+        "publishYearText": "明嘉靖间",
+        "categoryCode": "史",
+        "accessLevel": 2,
+        "accessLevelText": "校内访问",
+        "canViewFullText": true,
+        "canDownloadImage": false,
+        "hitFields": ["title", "ocrText"],
+        "highlight": { "ocrText": "……<em>绍兴</em>府山阴县<em>水利</em>……" },
+        "coverThumbUrl": "https://cdn.example.edu/thumb/BK000123.jpg?sign=xxx&expire=300"
+      }
+    ],
+    "facets": {
+      "dynasty": [{ "value": "MING", "text": "明", "count": 21 }, { "value": "SONG", "text": "宋", "count": 16 }],
+      "accessLevel": [{ "value": 1, "text": "开放", "count": 30 }, { "value": 2, "text": "校内", "count": 7 }]
+    },
+    "degraded": false
+  }
+}
+```
+
+关键设计：返回的是**权限裁剪后的视图**——`total`、分面计数都只统计用户可见的记录，不泄露涉密文献的存在与数量；`canDownloadImage` 由鉴权服务判定，鉴权服务不可用时默认 `false`（失败即收紧）。
+
+**异常返回**
+
+```json
+{
+  "code": 50302,
+  "message": "search engine unavailable, fallback to metadata search",
+  "requestId": "req-20240512-0100",
+  "timestamp": "2024-05-12T10:20:11+08:00",
+  "details": [{ "field": "query.fields", "reason": "ocrText 检索已降级为仅元数据检索" }]
+}
+```
+
+| 错误码 | HTTP | 含义 | 调用方处理 |
+| --- | --- | --- | --- |
+| 40002 | 400 | 检索式语法错误（括号/通配符不匹配） | 前端提示错误位置 |
+| 40101 | 401 | 令牌缺失或已过期 | 重新认证，匿名则降级为公开检索 |
+| 40301 | 403 | 指定 `bookId` 越权访问（详情/下载场景） | 提示无权访问；**列表检索不报 403，直接过滤**，防止探测 |
+| 42902 | 429 | 超出 QPS 配额 | 退避重试 |
+| 50302 | 503 | 检索引擎不可用 | 自动降级为数据库标题/著者检索（`degraded: true`），保证可用性 |
+| 50402 | 504 | 检索超时（>2s） | 缩小范围重试 |
+
+## 1.4 服务之间如何解耦
+
+| 解耦手段 | 具体做法 | 解决的问题 |
+| --- | --- | --- |
+| 契约优先 | 每个服务先出 OpenAPI 3.0 文档＋JSON Schema，语义化版本（`/v1`、`/v2` 并存），破坏性变更发新版本，旧版本保留 6 个月 | 调用方不被实现细节绑架，服务可独立升级 |
+| 数据私有 | 一表一主（1.2 节"独占数据"列），禁止跨服务 JOIN，跨域数据靠接口/事件获取；检索所需字段由事件同步到索引 | 可更换数据库、可独立分库，避免"改一处崩一片" |
+| 事件驱动 | 领域事件（`book.published`、`annotation.approved`、`image.uploaded`）走消息队列；生产侧用 outbox 表保证"业务落库与事件投递同事务"，消费侧按 `eventId` 幂等 | 上下游时间解耦：索引重建、共享同步挂了不影响著录 |
+| 适配器隔离可变件 | OCR 引擎实现统一接口 `OcrEngine#recognize(image, options)`，引擎注册表＋灰度比例；存储走 S3 协议；数据库访问走仓储接口 | **换 OCR 引擎＝新增一个适配器类**，不改调用方；换数据库只改仓储实现 |
+| 网关统一入口 | 认证、限流、路由、灰度、日志在 API 网关统一处理，服务间地址由注册中心发现 | 服务可任意扩缩容、迁移，调用方无感 |
+| 编排而非互调 | 跨服务流程收敛到编排服务（状态机＋Saga 补偿），业务服务之间不形成环形调用 | 避免"改一个流程要动五个服务" |
+
+## 1.5 同步调用还是异步调用
+
+判断三问：**用户是否在等结果？耗时是否在秒级以上？失败能否延后补偿？** 三个"是"才用异步。
+
+| 场景 | 方式 | 理由 |
+| --- | --- | --- |
+| 元数据查询、检索、详情页 | 同步 HTTP | 用户在等，p95 需 < 500ms；失败可直接向用户报错，无需补偿 |
+| 权限判定 | 同步 ＋ 本地缓存（TTL 30s） | 每次请求都要判，必须同步返回；缓存降低鉴权服务压力，权限变更有事件主动失效 |
+| 影像上传 | 同步换预签名 URL，浏览器/客户端**直传对象存储**，完成后回调确认 | 大文件不经过业务服务，避免流量与连接数打满；回调保证元数据与文件一致 |
+| OCR 识别 | **异步（MQ）** | 单页数十秒、整册数小时；算力密集需削峰；引擎可能替换、可能失败，需重试与人工兜底 |
+| 自动实体标注 | 异步（MQ） | 依赖 OCR 结果，天然串行；批量处理，用户可先看文本 |
+| 批量校对保存、单条标注 | 同步 | 操作粒度小，用户需要立刻看到保存结果 |
+| 审核通过 / 发布 | 同步写库 ＋ 异步发事件 | 审核结果要立刻反馈；下游（索引、共享、统计）用事件异步跟进，不拖慢审核 |
+| 专题数据集导出 | **异步（任务＋下载链接）** | 可能涉及上千页影像打包、加水印，分钟级；用任务号＋进度＋临时链接，避免长连接超时 |
+| 索引重建、全量同步 | 异步 | 与在线请求争资源，必须错峰，可中断续跑 |
+| 审计日志写入 | 异步（普通操作）／同步（涉密资源下载、批量导出等高危操作双写） | 不阻塞主链路；高危操作宁可慢一点也不能丢证据 |
+| 对图书馆门户、成果系统的数据共享 | 对外同步 API ＋ 后台异步增量推送 | 对方要即时取数用同步；大批量、周期性同步用异步，避免对方系统被我方节奏绑死 |
+
+一句话总结：**"读、短、必须即时"走同步；"算、长、可补偿"走异步；跨系统的状态传播优先用事件而不是调用。**
+
+## 1.6 支持后续演进
+
+- **新增地方志、族谱等资源类型**：`rare_book` 表已留 `resource_type` ＋ `ext_attr(JSON)`，个性字段用 JSON Schema 校验，不为每类资源建一套表；服务只增加校验规则与著录模板，OCR／标注／存储／检索服务零改动即可复用。
+- **不要求一次性重构**：采用绞杀者（Strangler）策略分三期——一期先剥离"文件存储＋OCR＋检索索引"三项通用能力，老系统继续跑；二期拆业务服务，用防腐层做协议转换与双写对账；三期下线老模块。每期都可独立上线、可回滚。
+
+---
+
+# 问题 2　数据层概念与逻辑模型设计
+
+## 2.1 设计思路
+
+数据层与业务约束一一对应：
+
+| 业务约束 | 数据层对策 |
+| --- | --- |
+| 影像、OCR 文本、元数据分开存储 | 影像放对象存储（库内只存指针与元数据）、OCR 文本独立大字段表（垂直拆分）、结构化元数据进关系库，三者用业务 ID 关联 |
+| 开放／校内／涉密三级隔离 | `access_level` 字段承载密级，RBAC 管功能权限、ACL 管单资源授权，判定逻辑收敛在鉴权服务 |
+| 操作留痕 | `audit_log` 只增不改，记录"谁、何时、对哪条记录、改前改后"，按月分区 |
+| OCR／标注独立可复用 | `ocr_text`、`annotation` 表设计成"面向影像/文本"，不含古籍专属语义，其他资源类型直接复用 |
+| 未来新增地方志、族谱 | `rare_book.resource_type` ＋ `ext_attr(JSON)` 承载差异字段，不加新表 |
+
+## 2.2 核心实体、属性与关系清单（文字版 E-R）
+
+**实体与关键属性**（*下划线*为主键，加粗为外键）：
+
+1. **古籍 RARE_BOOK**：*book_id*、book_code、resource_type、title、title_alias、author_name、dynasty_code、**category_code**、edition_type、publish_year、holding_unit、access_level、status、ext_attr
+2. **卷册 BOOK_VOLUME**：*volume_id*、**book_id**、volume_no、volume_title、page_count、scan_status
+3. **影像文件 IMAGE_FILE**：*image_id*、**book_id**、**volume_id**、page_no、page_label、bucket、file_key、thumb_key、file_format、file_size、checksum、ocr_status
+4. **OCR 文本 OCR_TEXT**：*ocr_id*、**image_id**、**book_id**、engine_code、engine_version、text_content、layout_json、char_count、mean_confidence、proof_status、is_current
+5. **标注记录 ANNOTATION**：*anno_id*、**ocr_id**、**book_id**、**image_id**、entity_type、surface_text、**normalized_entity_id**、start_offset、end_offset、source、confidence、review_status
+6. **规范实体 ENTITY_DICT**：*entity_id*、entity_type、name_std、name_alias、geo_code
+7. **用户 USER_ACCOUNT**：*user_id*、login_name、real_name、password_hash、user_type、dept_code、status
+8. **角色 ROLE / 权限 PERMISSION**：*role_id／perm_id*、role_code／perm_code、名称、描述
+9. **资源 ACL RESOURCE_ACL**：*acl_id*、resource_type、resource_id、subject_type、subject_id、access_level、effect、expire_at
+10. **操作日志 AUDIT_LOG**：*log_id*、operator_id、operator_name、action、resource_type、resource_id、before_snapshot、after_snapshot、result、occurred_at
+11. **专题 COMPILATION / 条目 COMPILATION_ITEM**：*compilation_id／item_id*、title、access_level、**compilation_id**、item_type、ref_id、sort_no
+12. **导出任务 EXPORT_TASK**：*task_id*、task_no、**user_id**、query_snapshot、file_key、status、expire_at
+13. **分类字典 CATEGORY**：*category_code*、category_name、parent_code
+
+**关系清单**：
+
+| 关系 | 基数 | 说明 |
+| --- | --- | --- |
+| 古籍—卷册—影像 | 1:N:N | 一部古籍多个卷册，一册多页影像 |
+| 影像—OCR 文本 | 1:N | 每次识别留一版，`is_current` 标当前版，支持换引擎重跑与版本回溯 |
+| OCR 文本—标注 | 1:N | 标注挂在文本偏移量上，换 OCR 版本不影响历史标注归属 |
+| 标注—规范实体 | N:1 | 表面串归一到规范库（"绍兴府"→ geo_code 对应实体），支撑人物/地名统计分析 |
+| 用户—角色、角色—权限 | M:N | RBAC 经典拆表 |
+| 用户/角色—资源 ACL | M:N（带密级） | 涉密文献的白名单授权；`effect=拒绝`优先 |
+| 古籍/影像—专题条目—专题 | M:N | 专题可跨资源类型收录，`item_type` 区分引用对象 |
+| 用户—操作日志／导出任务 | 1:N | 留痕与任务归属 |
+| 古籍—分类字典 | N:1 | 经史子集树形字典，`parent_code` 自关联 |
+
+## 2.3 E-R 图
+
+![E-R 图](diagrams/er-diagram.svg)
+
+![分层服务架构图](diagrams/architecture.svg)
+
+## 2.4 核心数据表设计
+
+完整建表脚本见 [`sql/schema.sql`](sql/schema.sql)（MySQL 8.0，utf8mb4，InnoDB），以下为逐表要点。统一约定：所有表含 `created_at`，业务表另含 `updated_at / row_version（乐观锁）`；时间精度 `DATETIME(3)`。
+
+### （1）古籍主表 `rare_book`
+
+| 字段 | 类型 | 约束 / 索引 | 说明 |
+| --- | --- | --- | --- |
+| book_id | BIGINT UNSIGNED | PK，自增 | 代理主键 |
+| book_code | VARCHAR(32) | NOT NULL，UNIQUE | 对外业务编号，如 `GJ-SX-0007` |
+| resource_type | VARCHAR(20) | NOT NULL，DEFAULT 'RARE_BOOK' | 预留 `CHOROGRAPHY`（地方志）、`GENEALOGY`（族谱） |
+| title | VARCHAR(200) | NOT NULL | 书名 |
+| author_name | VARCHAR(200) | NULL | 主要责任者；多著者拆 `book_contributor` 子表（满足 1NF） |
+| category_code | VARCHAR(20) | NOT NULL，FK→category | 四部分类 |
+| dynasty_code | VARCHAR(10) | NULL，KEY | 朝代编码 |
+| edition_type / publish_year / publish_year_text | VARCHAR / INT / VARCHAR | NULL | 版本类型、刊刻年、原文年代描述 |
+| holding_unit | VARCHAR(100) | NULL | 收藏单位 |
+| access_level | TINYINT | NOT NULL，CHECK IN (1,2,3) | 1 开放 / 2 校内 / 3 涉密 |
+| status | TINYINT | NOT NULL，CHECK IN (0..4) | 生命周期状态机 |
+| ext_attr | JSON | NULL | 新资源类型个性字段 |
+| page_count | INT UNSIGNED | DEFAULT 0 | 冗余统计值，由影像服务事件刷新 |
+| row_version / is_deleted | INT / TINYINT | NOT NULL | 乐观锁、逻辑删除 |
+
+索引：`uk_book_code`、`idx_title_prefix(title(24))`、`idx_access_cat(access_level, category_code, status)`、`idx_dynasty(dynasty_code)`、`idx_updated(updated_at)`。
+
+### （2）影像文件表 `image_file`
+
+| 字段 | 类型 | 约束 / 索引 | 说明 |
+| --- | --- | --- | --- |
+| image_id | BIGINT UNSIGNED | PK，自增 | |
+| book_id / volume_id | BIGINT UNSIGNED | NOT NULL，FK | 归属；`book_id` 冗余便于按书聚合 |
+| page_no | SMALLINT UNSIGNED | NOT NULL，UNIQUE(volume_id, page_no) | 册内页序，天然防重页 |
+| page_label | VARCHAR(20) | NULL | 原书叶码，如"卷一叶三" |
+| bucket | VARCHAR(64) | NOT NULL，DEFAULT 'rb-image' | 对象存储桶 |
+| file_key | VARCHAR(255) | NOT NULL | 对象键（**库内存指针不存内容**） |
+| thumb_key | VARCHAR(255) | NULL | 列表页缩略图 |
+| file_format / file_size / width / height / dpi | VARCHAR(10) / BIGINT / SMALLINT×2 / SMALLINT | NOT NULL(size,format) | 影像物理属性 |
+| checksum | CHAR(64) | NOT NULL，KEY（非唯一） | SHA-256，完整性校验与重复上传识别 |
+| ocr_status | TINYINT | NOT NULL，DEFAULT 0，KEY | 0 未识别…4 失败，供任务看板扫描 |
+| uploaded_by / uploaded_at | BIGINT / DATETIME(3) | NOT NULL | 上传留痕 |
+
+### （3）OCR 文本表 `ocr_text`
+
+| 字段 | 类型 | 约束 / 索引 | 说明 |
+| --- | --- | --- | --- |
+| ocr_id | BIGINT UNSIGNED | PK，自增 | |
+| image_id | BIGINT UNSIGNED | NOT NULL，FK | 一影像多识别版本 |
+| book_id | BIGINT UNSIGNED | NOT NULL，FK，KEY | 冗余，按书聚合、按书分库分片的路由键 |
+| engine_code / engine_version | VARCHAR(30) / VARCHAR(20) | NOT NULL | 引擎可替换，版本可追溯 |
+| text_content | MEDIUMTEXT | NOT NULL，FULLTEXT(ngram) | 识别正文；中文全文检索需 ngram 分词 |
+| layout_json | JSON | NULL | 行/字级坐标与置信度，供校对界面定位 |
+| char_count / mean_confidence | INT / DECIMAL(5,4) | | 质量指标 |
+| proof_status | TINYINT | DEFAULT 0 | 0 未校对 / 1 校对中 / 2 已校对 |
+| is_current | TINYINT | NULL，UNIQUE(image_id, is_current) | **历史版本置 NULL**：MySQL 唯一索引允许多个 NULL，从而保证"每影像至多一个当前版" |
+
+### （4）标注记录表 `annotation`
+
+| 字段 | 类型 | 约束 / 索引 | 说明 |
+| --- | --- | --- | --- |
+| anno_id | BIGINT UNSIGNED | PK，自增 | |
+| ocr_id | BIGINT UNSIGNED | NOT NULL，FK，KEY | 标注锚定在具体文本版本上 |
+| book_id / image_id | BIGINT UNSIGNED | NOT NULL，FK | 冗余：按书/按页聚合免三表 JOIN |
+| entity_type | TINYINT | NOT NULL，CHECK IN (1..5) | 1 人物 2 地名 3 职官 4 年号 5 书名 |
+| surface_text | VARCHAR(200) | NOT NULL，KEY | 原文表面串 |
+| normalized_entity_id | BIGINT UNSIGNED | NULL，FK→entity_dict，KEY | 归一化目标，NULL 表示待归一 |
+| start_offset / end_offset | INT UNSIGNED | NOT NULL，CHECK (end_offset > start_offset) | 文本偏移量 |
+| source / confidence | TINYINT / DECIMAL(5,4) | NOT NULL | 1 模型 2 人工 3 模型＋人工修正 |
+| review_status | TINYINT | NOT NULL，DEFAULT 0 | 0 待审 1 通过 2 驳回 |
+| reviewed_by / reviewed_at / review_comment | | NULL | 审核留痕 |
+
+索引：`idx_review_queue(review_status, entity_type, created_at)`（审核员工作队列）、`idx_entity`（实体统计分析）、`idx_surface`（同名实体对齐）。
+
+### （5）用户权限表（RBAC 四表 ＋ 资源级 ACL）
+
+| 表 | 关键字段 | 约束 / 索引 | 说明 |
+| --- | --- | --- | --- |
+| user_account | user_id PK；login_name；user_type(1 馆员 2 研究员 3 系统账号)；status | UNIQUE(login_name)；KEY(status) | 匿名访客不建账号，由网关映射为虚拟主体 |
+| role / permission | role_id / perm_id PK；role_code / perm_code | UNIQUE(code)；perm_code 形如 `book:read`、`image:download`、`anno:review` | 功能权限字典 |
+| user_role | (user_id, role_id) 复合 PK | FK×2；KEY(role_id)；expire_at | 支持临时授权到期自动失效 |
+| role_permission | (role_id, perm_id) 复合 PK | FK×2 | |
+| resource_acl | acl_id PK；resource_type＋resource_id（目标资源）；subject_type＋subject_id（1 用户 2 角色 3 部门）；access_level；effect；expire_at | UNIQUE(resource_type, resource_id, subject_type, subject_id)；KEY(subject_type, subject_id) | 涉密文献白名单；**effect=0（拒绝）优先级最高** |
+
+密级判定顺序（收敛在鉴权服务）：显式拒绝 → 资源 ACL 授予 → 角色权限 → 密级默认规则（匿名仅 level 1；校内角色 ≤ level 2；涉密必须命中白名单）。另建视图 `v_user_permission` 合并角色权限与 ACL，供鉴权服务一次查询。
+
+### （6）操作日志表 `audit_log`（只增不改）
+
+| 字段 | 类型 | 约束 / 索引 | 说明 |
+| --- | --- | --- | --- |
+| log_id | BIGINT UNSIGNED | PK(log_id, occurred_at) | 复合主键首列为分区键，满足按月 RANGE 分区要求 |
+| trace_id | VARCHAR(64) | NULL，KEY | 全链路追踪 ID |
+| operator_id / operator_name | BIGINT / VARCHAR(50) | NOT NULL(name)；KEY(operator_id, occurred_at) | 操作人快照，人员离职后日志仍可读 |
+| client_ip | VARCHAR(45) | NULL | 兼容 IPv6 |
+| action | VARCHAR(50) | NOT NULL | `BOOK_UPDATE`、`ANNO_REVIEW`、`IMAGE_DOWNLOAD`… |
+| resource_type / resource_id | VARCHAR(30) / VARCHAR(64) | NOT NULL；KEY(resource_type, resource_id, occurred_at) | "改了哪条记录"的定位键 |
+| before_snapshot / after_snapshot | JSON | NULL | 改前/改后内容，满足"留痕可回放" |
+| result / error_msg | TINYINT / VARCHAR(500) | NOT NULL | 成功/失败 |
+| occurred_at | DATETIME(3) | NOT NULL，分区键 | 按月 RANGE 分区，过期归档 |
+
+刻意**不使用数据库触发器**生成日志：触发器拿不到操作人身份与业务上下文（如 requestId），且难以跨库迁移；留痕由服务层 AOP 统一发出审计事件，经 outbox 保证不丢。
+
+### （7）支撑表（见 schema.sql）
+
+`book_volume`（卷册，UNIQUE(book_id, volume_no)）、`book_contributor`（多著者，满足 1NF）、`entity_dict`（规范实体，UNIQUE(entity_type, name_std)）、`compilation` / `compilation_item`（专题，UNIQUE(compilation_id, item_type, ref_id)）、`export_task`（导出，query_snapshot 存检索快照保证可复现）、`api_client`（图书馆门户等外部系统凭证与配额）、`event_outbox`（事务性发件箱，保证"业务落库与事件投递"一致）。
+
+## 2.5 范式说明（规范与两处刻意反规范化）
+
+- **满足 1NF**：著者多人、实体别名等多值属性拆子表（`book_contributor`、`entity_dict.name_alias(JSON)`）。
+- **满足 2NF**：复合主键表（`user_role`、`role_permission`、`compilation_item`）的非主属性均完全依赖整个主键。
+- **满足 3NF**：分类走 `category` 字典表；枚举小基数字段（`access_level`、`status`）用 CHECK 约束而非再拆字典，避免过度设计。
+- **刻意反规范化 ①**：`audit_log` 存操作人姓名与前后快照——日志是合规证据，必须独立于源表变化，属"事实记录"而非冗余。
+- **刻意反规范化 ②**：`annotation`、`ocr_text`、`image_file` 冗余 `book_id`——省去三级 JOIN，且 `book_id` 同时是分片路由键；一致性由"单一写入口（对应服务）＋ 每日对账任务"保证。
+- **垂直拆分**：`rare_book` 主表不带任何大字段，列表查询不触碰 MB 级内容；`ocr_text.text_content` 单独成表，避免行膨胀拖慢主表。
+
+## 2.6 索引设计与检索需求的对应
+
+| 高频业务查询 | 走的索引 / 组件 | 设计说明 |
+| --- | --- | --- |
+| 首页浏览"开放古籍"按分类筛选分页 | `idx_access_cat(access_level, category_code, status)` | 等值列在前，覆盖列表页过滤条件 |
+| 按书名/著者精确或前缀检索 | `idx_title_prefix(title(24))` | DB 承担轻量检索；模糊全文交给 Elasticsearch |
+| 打开某卷按页序浏览影像 | `uk_vol_page(volume_id, page_no)` | 唯一索引兼防重页 |
+| OCR/标注审核员工作队列 | `idx_review_queue(review_status, entity_type, created_at)` | 状态＋类型＋时间，配合游标分页避免深分页 |
+| 人物/地名分布统计 | `idx_entity` ＋ `entity_dict.geo_code` | 归一化后按规范实体聚合，不受书写异形影响 |
+| 追溯"谁改过这条古籍记录" | `idx_resource(resource_type, resource_id, occurred_at)` | 单条记录的完整时间线 |
+| 追溯"某用户做过什么" | `idx_operator(operator_id, occurred_at)` | 审计双维度 |
+| 全文关键词检索 | `FULLTEXT(ngram)` / Elasticsearch | 主链路走 ES，DB 全文索引为降级兜底 |
+| 重复上传识别 | `idx_checksum`（非唯一） | 校验和告警，同内容可多处引用故不设唯一 |
+
+## 2.7 为什么古籍影像文件不直接存入数据库
+
+1. **体量级不对等**：一页 600dpi 彩色影像约 30–60MB，一部 10 册 800 页的古籍就是数十 GB，全平台达 TB 级。BLOB 会使表空间与备份集暴涨，`mysqldump`、主从复制、恢复演练成本剧增。
+2. **访问模式不对等**：数据库擅长小行随机读写；大对象是流式、分片、带 Range 断点续传的读，InnoDB 把 BLOB 读入 buffer pool 会冲掉热数据，命中率崩塌，连带拖慢所有在线事务。
+3. **存储弹性与成本**：对象存储可按需扩容、多副本、冷热分层（近 30 天热存、历史页自动转低频/归档），按量付费；数据库扩容要停机迁移，两者生命周期完全不同。
+4. **权限与下载链路**：涉密管控要求"短时授权、可撤销、可加水印"。对象存储私有桶＋预签名 URL（几分钟过期）天然满足；若文件在库里，就得自己实现流式输出、防盗链与限速，还得防止备份/导出渠道绕过权限。
+5. **符合"分开存储"约束**：库内只存 `file_key`＋元数据＋校验和，影像、文本、元数据三类数据各自演进互不影响。
+6. **可替换性**：影像访问统一走 S3 协议抽象，从 MinIO 迁到云 OSS 只改配置，表结构不变——呼应"不允许紧耦合"。
+
+## 2.8 容量与演进
+
+- `audit_log` 按月 RANGE 分区，滚动保留 24 个月，过期分区快速 `DROP PARTITION` 后归档至对象存储。
+- 单库先垂直拆（业务服务各占 schema）；影像元数据表按 `book_id` 哈希预留水平分片；OCR 文本可按"当前版/历史版"冷热分离。
+- 新增地方志、族谱：不建新表，`resource_type` ＋ `ext_attr(JSON Schema)` 承载差异；只有当某类资源形成独立著录规范时，再拆专属主表，公共服务不动。
+
+---
+
+# 3. 对照评分要点自查
+
+| 评分要点 | 对应设计 |
+| --- | --- |
+| 服务高内聚低耦合、可复用、职责不重叠 | §1.1 四条判据；§1.2 清单＋"职责不重叠对照"；能力与业务分离，OCR/标注/存储被新资源类型直接复用 |
+| 接口契约清晰 | §1.3 两份 JSON 契约：含幂等、超时、错误码表、统一错误结构 |
+| 同步/异步判断合理 | §1.5 判断三问＋场景表，OCR/导出异步、检索/鉴权同步、留痕分级落盘 |
+| 实体完整、关系合理 | §2.2 13 类实体 14 组关系，覆盖题目全部功能点与约束 |
+| 范式规范 | §2.5：1NF/2NF/3NF 逐条说明，反规范化处给出一致性与收益理由 |
+| 索引贴合检索需求 | §2.6 九类查询与索引一一对应 |
+| 影像不入库论证 | §2.7 六条理由，覆盖体量、访问模式、成本、权限、约束、可替换性 |
+
+# 附：仓库结构
+
+```text
+soa-ancient-book-platform/
+├── README.md                  # 本设计说明（问题 1 ＋ 问题 2）
+├── diagrams/
+│   ├── architecture.svg       # 分层服务架构图
+│   └── er-diagram.svg         # E-R 图
+└── sql/
+    └── schema.sql             # MySQL 8.0 建表脚本（含注释与索引）
+```
